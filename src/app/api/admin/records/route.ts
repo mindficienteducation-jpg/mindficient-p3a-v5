@@ -6,10 +6,10 @@ export const dynamic = 'force-dynamic';
 export async function POST(req: Request) {
   try {
     const { adminPin } = await req.json();
-    const expectedPin = (process.env.TEACHER_ADMIN_PIN || '8899').trim();
+    const expectedPin = (process.env.TEACHER_ADMIN_PIN || '0725').trim();
 
     if (String(adminPin || '').trim() !== expectedPin) {
-      return NextResponse.json({ error: '老師管理密碼不正確！（預設密碼為 8899）' }, { status: 401 });
+      return NextResponse.json({ error: '老師管理密碼不正確！' }, { status: 401 });
     }
 
     const status = getSupabaseStatus();
