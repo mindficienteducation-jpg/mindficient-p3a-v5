@@ -6,8 +6,8 @@ export async function POST(req: Request) {
   try {
     const { quizDate, questionId, dialogue } = await req.json();
     const sb = getSupabaseAdmin();
-    // Versioned cache path bypasses old male-only WAVs and reuses audio across dates
-    const storagePath = `v2-voices/${questionId || quizDate || 'live'}.wav`;
+    // v3-voices path bypasses all old male-only cached WAVs in Supabase Storage
+    const storagePath = `v3-voices/${questionId || quizDate || 'live'}.wav`;
 
     if (sb) {
       const { data: pub } = sb.storage.from('listening-audio').getPublicUrl(storagePath);
@@ -40,3 +40,4 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: e.message }, { status: 500 });
   }
 }
+// === END OF ROUTE_TS ===
