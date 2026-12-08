@@ -15,8 +15,10 @@ const FEMALE_SPEAKERS = new Set([
   'Sarah Lo', 'Sokari', 'Stella', 'Traveller 2', 'Wendy',
 ]);
 
-const FEMALE_VOICES = ['Aoede', 'Kore', 'Leda', 'Zephyr'];
-const MALE_VOICES = ['Charon', 'Puck', 'Orus', 'Fenrir'];
+const FEMALE_VOICES = ['Aoede', 'Zephyr', 'Leda'];
+const MALE_VOICES = ['Charon', 'Orus', 'Fenrir'];
+const FEMALE_ALIASES = ['Chloe', 'Sophie', 'Emma'];
+const MALE_ALIASES = ['Marcus', 'Oliver', 'Arthur'];
 
 export function isFemaleSpeaker(speaker: string): boolean {
   const s = (speaker || '').trim();
@@ -87,7 +89,7 @@ async function synthesizeSingleVoicePcm(
   text: string,
   voiceName: string
 ): Promise<Buffer | null> {
-  const prompt = `Read this HKDSE English listening exam excerpt naturally at clear British exam-recording pace:\n${text}`;
+  const prompt = `Read this HKDSE English listening exam excerpt naturally at a clear British exam-recording pace:\n${text}`;
   const res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`,
     {
@@ -115,16 +117,13 @@ async function synthesizeTurnsConcatWav(
   turns: { speaker: string; text: string }[],
   voiceMap: Map<string, string>
 ): Promise<Buffer | null> {
-  const parts = await Promise.all(
-    turns.map((t) =>
-      synthesizeSingleVoicePcm(
-        apiKey,
-        t.text,
-        voiceMap.get(t.speaker) || (isFemaleSpeaker(t.speaker) ? 'Aoede' : 'Charon')
-      )
-    )
-  );
-  if (parts.some((p) => !p || p.length === 0)) return null;
+  const parts: (Buffer | null)[] = [];
+  for (const t of turns) {
+    const v = voiceMap.get(t.speaker) || (isFemaleSpeaker(t.speaker) ? 'Aoede' : 'Charon');
+    const pcm = await synthesizeSingleVoicePcm(apiKey, t.text, v);
+    if (!pcm || pcm.length === 0) return null;
+    parts.push(pcm);
+  }
   const pause = Buffer.alloc(Math.floor(24000 * 0.28) * 2, 0);
   const out: Buffer[] = [];
   parts.forEach((p, i) => {
@@ -159,13 +158,18 @@ export async function synthesizeDialogueWavBuffer(
   }
 
   const voiceMap = new Map<string, string>();
+  const aliasMap = new Map<string, string>();
   let f = 0;
   let m = 0;
   for (const sp of uniq) {
     if (isFemaleSpeaker(sp)) {
-      voiceMap.set(sp, FEMALE_VOICES[f++ % FEMALE_VOICES.length]);
+      voiceMap.set(sp, FEMALE_VOICES[f % FEMALE_VOICES.length]);
+      aliasMap.set(sp, FEMALE_ALIASES[f % FEMALE_ALIASES.length]);
+      f++;
     } else {
-      voiceMap.set(sp, MALE_VOICES[m++ % MALE_VOICES.length]);
+      voiceMap.set(sp, MALE_VOICES[m % MALE_VOICES.length]);
+      aliasMap.set(sp, MALE_ALIASES[m % MALE_ALIASES.length]);
+      m++;
     }
   }
 
@@ -180,10 +184,12 @@ export async function synthesizeDialogueWavBuffer(
 
   if (uniq.length === 2) {
     const [spA, spB] = uniq;
+    const aliasA = aliasMap.get(spA)!;
+    const aliasB = aliasMap.get(spB)!;
     const script = merged
-      .map((d) => `${d.speaker === spA ? 'SpeakerA' : 'SpeakerB'}: ${d.text}`)
+      .map((d) => `${aliasMap.get(d.speaker)!}: ${d.text}`)
       .join('\n');
-    const prompt = `Read this HKDSE English listening exam dialogue naturally at clear British exam-recording pace:\n${script}`;
+    const prompt = `TTS the following HKDSE English listening exam conversation between ${aliasA} and ${aliasB} naturally at a clear British exam-recording pace:\n${script}`;
     const res = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`,
       {
@@ -196,8 +202,8 @@ export async function synthesizeDialogueWavBuffer(
             speechConfig: {
               multiSpeakerVoiceConfig: {
                 speakerVoiceConfigs: [
-                  { speaker: 'SpeakerA', voiceConfig: { prebuiltVoiceConfig: { voiceName: voiceMap.get(spA)! } } },
-                  { speaker: 'SpeakerB', voiceConfig: { prebuiltVoiceConfig: { voiceName: voiceMap.get(spB)! } } },
+                  { speaker: aliasA, voiceConfig: { prebuiltVoiceConfig: { voiceName: voiceMap.get(spA)! } } },
+                  { speaker: aliasB, voiceConfig: { prebuiltVoiceConfig: { voiceName: voiceMap.get(spB)! } } },
                 ],
               },
             },
