@@ -25,10 +25,8 @@ export function isFemaleSpeaker(speaker: string): boolean {
 }
 
 function pcmBufferToWavBuffer(pcmInput: Buffer, sampleRate = 24000): Buffer {
-  const pcm =
-    pcmInput.length % 2 === 1 ? pcmInput.subarray(0, pcmInput.length - 1) : pcmInput;
+  const pcm = pcmInput.length % 2 === 1 ? pcmInput.subarray(0, pcmInput.length - 1) : pcmInput;
   const header = Buffer.alloc(44);
-  const byteRate = sampleRate * 2;
   header.write('RIFF', 0);
   header.writeUInt32LE(36 + pcm.length, 4);
   header.write('WAVE', 8);
@@ -37,7 +35,7 @@ function pcmBufferToWavBuffer(pcmInput: Buffer, sampleRate = 24000): Buffer {
   header.writeUInt16LE(1, 20);
   header.writeUInt16LE(1, 22);
   header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt32LE(sampleRate * 2, 28);
   header.writeUInt16LE(2, 32);
   header.writeUInt16LE(16, 34);
   header.write('data', 36);
@@ -49,8 +47,7 @@ export function buildCuratedExamQuestion(rawItem: any): QuizQuestion {
   const local = LOCAL_MAP.get(rawItem.id) || rawItem;
   const ans = local.primary_answer || rawItem.primary_answer;
   const distractor =
-    local.distractor_word ||
-    (local.common_mistakes?.[0] || 'initial option').replace(/^\*/, '');
+    local.distractor_word || (local.common_mistakes?.[0] || 'initial option').replace(/^\*/, '');
   const shortTheme = (local.theme || '').split('（')[0].trim();
 
   return {
@@ -70,9 +67,8 @@ export function buildCuratedExamQuestion(rawItem: any): QuizQuestion {
       Array.isArray(local.dialogue) && local.dialogue.length > 0
         ? local.dialogue
         : [
-            { speaker: 'Chloe', text: `Should we write down ${distractor} on the summary sheet first?` },
-            { speaker: 'Marcus', text: `Actually, wait — according to the updated briefing, the exact wording is ${ans}.` },
-            { speaker: 'Chloe', text: `Got it, let me record ${ans} clearly in the blank.` },
+            { speaker: 'Chloe', text: `Should we write down ${distractor} first?` },
+            { speaker: 'Marcus', text: `Wait — the updated note says ${ans}.` },
           ],
     gmp: local.gmp || rawItem.gmp,
     audio_url: null,
@@ -81,24 +77,9 @@ export function buildCuratedExamQuestion(rawItem: any): QuizQuestion {
 
 export async function generateTenQuestionsWithGemini(
   rawItems: any[],
-  useLiveAi = false
+  _useLiveAi = false
 ): Promise<QuizQuestion[]> {
-  const baseQuestions = rawItems.map(buildCuratedExamQuestion);
-  const apiKey = process.env.GEMINI_API_KEY;
-
-  // Preserve verbatim HKEAA dialogues whenever already present in the master bank
-  const allHaveVerbatimDialogue = baseQuestions.every(
-    (q) =>
-      Array.isArray(q.dialogue) &&
-      q.dialogue.length > 0 &&
-      q.dialogue[0]?.speaker !== 'Chloe'
-  );
-
-  if (!apiKey || !useLiveAi || allHaveVerbatimDialogue) {
-    return baseQuestions;
-  }
-
-  return baseQuestions;
+  return rawItems.map(buildCuratedExamQuestion);
 }
 
 async function synthesizeSingleVoicePcm(
@@ -106,31 +87,26 @@ async function synthesizeSingleVoicePcm(
   text: string,
   voiceName: string
 ): Promise<Buffer | null> {
-  const ttsPrompt = `Read this HKDSE English listening exam recording excerpt naturally at clear British exam-recording pace:\n${text}`;
+  const prompt = `Read this HKDSE English listening exam excerpt naturally at clear British exam-recording pace:\n${text}`;
   const res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        contents: [{ parts: [{ text: ttsPrompt }] }],
+        contents: [{ parts: [{ text: prompt }] }],
         generationConfig: {
           responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName },
-            },
-          },
+          speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName } } },
         },
       }),
     }
   );
-
   if (!res.ok) return null;
   const data = await res.json();
-  const inlineData = data?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-  if (!inlineData) return null;
-  const buf = Buffer.from(inlineData, 'base64');
+  const b64 = data?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+  if (!b64) return null;
+  const buf = Buffer.from(b64, 'base64');
   return buf.length % 2 === 1 ? buf.subarray(0, buf.length - 1) : buf;
 }
 
@@ -139,7 +115,7 @@ async function synthesizeTurnsConcatWav(
   turns: { speaker: string; text: string }[],
   voiceMap: Map<string, string>
 ): Promise<Buffer | null> {
-  const pcmParts = await Promise.all(
+  const parts = await Promise.all(
     turns.map((t) =>
       synthesizeSingleVoicePcm(
         apiKey,
@@ -148,17 +124,14 @@ async function synthesizeTurnsConcatWav(
       )
     )
   );
-
-  if (pcmParts.some((p) => !p || p.length === 0)) return null;
-
-  const pauseBuf = Buffer.alloc(Math.floor(24000 * 0.28) * 2, 0);
-  const combined: Buffer[] = [];
-  pcmParts.forEach((part, idx) => {
-    if (part) combined.push(part);
-    if (idx < pcmParts.length - 1) combined.push(pauseBuf);
+  if (parts.some((p) => !p || p.length === 0)) return null;
+  const pause = Buffer.alloc(Math.floor(24000 * 0.28) * 2, 0);
+  const out: Buffer[] = [];
+  parts.forEach((p, i) => {
+    if (p) out.push(p);
+    if (i < parts.length - 1) out.push(pause);
   });
-
-  return pcmBufferToWavBuffer(Buffer.concat(combined), 24000);
+  return pcmBufferToWavBuffer(Buffer.concat(out), 24000);
 }
 
 export async function synthesizeDialogueWavBuffer(
@@ -167,45 +140,82 @@ export async function synthesizeDialogueWavBuffer(
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey || !Array.isArray(dialogue) || dialogue.length === 0) return null;
 
-  // Merge consecutive lines spoken by the exact same speaker
-  const mergedTurns: { speaker: string; text: string }[] = [];
+  const merged: { speaker: string; text: string }[] = [];
   for (const turn of dialogue) {
     const sp = (turn.speaker || 'Speaker').trim();
     const tx = (turn.text || '').trim();
     if (!tx) continue;
-    if (mergedTurns.length > 0 && mergedTurns[mergedTurns.length - 1].speaker === sp) {
-      mergedTurns[mergedTurns.length - 1].text += ` ${tx}`;
+    if (merged.length > 0 && merged[merged.length - 1].speaker === sp) {
+      merged[merged.length - 1].text += ` ${tx}`;
     } else {
-      mergedTurns.push({ speaker: sp, text: tx });
+      merged.push({ speaker: sp, text: tx });
     }
   }
-  if (mergedTurns.length === 0) return null;
+  if (merged.length === 0) return null;
 
-  // Assign distinct gender-accurate Gemini voices to each unique speaker
-  const uniqueSpeakers: string[] = [];
-  for (const t of mergedTurns) {
-    if (!uniqueSpeakers.includes(t.speaker)) uniqueSpeakers.push(t.speaker);
+  const uniq: string[] = [];
+  for (const t of merged) {
+    if (!uniq.includes(t.speaker)) uniq.push(t.speaker);
   }
 
   const voiceMap = new Map<string, string>();
-  let fIdx = 0;
-  let mIdx = 0;
-  for (const sp of uniqueSpeakers) {
+  let f = 0;
+  let m = 0;
+  for (const sp of uniq) {
     if (isFemaleSpeaker(sp)) {
-      voiceMap.set(sp, FEMALE_VOICES[fIdx % FEMALE_VOICES.length]);
-      fIdx++;
+      voiceMap.set(sp, FEMALE_VOICES[f++ % FEMALE_VOICES.length]);
     } else {
-      voiceMap.set(sp, MALE_VOICES[mIdx % MALE_VOICES.length]);
-      mIdx++;
+      voiceMap.set(sp, MALE_VOICES[m++ % MALE_VOICES.length]);
     }
   }
 
-  // Case 1: Monologue / Single-speaker excerpt (105 items)
-  if (uniqueSpeakers.length === 1) {
-    const sp = uniqueSpeakers[0];
-    const fullText = mergedTurns.map((t) => t.text).join(' ');
-    const pcm = await synthesizeSingleVoicePcm(apiKey, fullText, voiceMap.get(sp)!);
+  if (uniq.length === 1) {
+    const pcm = await synthesizeSingleVoicePcm(
+      apiKey,
+      merged.map((t) => t.text).join(' '),
+      voiceMap.get(uniq[0])!
+    );
     return pcm ? pcmBufferToWavBuffer(pcm, 24000) : null;
   }
 
-  // Case 2: Standard 2-speaker dialogue (13
+  if (uniq.length === 2) {
+    const [spA, spB] = uniq;
+    const script = merged
+      .map((d) => `${d.speaker === spA ? 'SpeakerA' : 'SpeakerB'}: ${d.text}`)
+      .join('\n');
+    const prompt = `Read this HKDSE English listening exam dialogue naturally at clear British exam-recording pace:\n${script}`;
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=${apiKey}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              multiSpeakerVoiceConfig: {
+                speakerVoiceConfigs: [
+                  { speaker: 'SpeakerA', voiceConfig: { prebuiltVoiceConfig: { voiceName: voiceMap.get(spA)! } } },
+                  { speaker: 'SpeakerB', voiceConfig: { prebuiltVoiceConfig: { voiceName: voiceMap.get(spB)! } } },
+                ],
+              },
+            },
+          },
+        }),
+      }
+    );
+    if (res.ok) {
+      const data = await res.json();
+      const b64 = data?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      if (b64) return pcmBufferToWavBuffer(Buffer.from(b64, 'base64'), 24000);
+    }
+  }
+
+  return synthesizeTurnsConcatWav(apiKey, merged, voiceMap);
+}
+
+export function getLocalMasterItems(): any[] {
+  return (masterDb as any).items || [];
+}
+// === END OF GEMINI_ENGINE ===
