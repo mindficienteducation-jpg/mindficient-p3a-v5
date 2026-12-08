@@ -24,6 +24,22 @@ import type { QuizQuestion } from '@/lib/gmpGrader';
 const CLASSES = ['F4', 'F5', 'F6'];
 const STORAGE_KEY = 'mindficient_p3a_student_v5';
 
+const FEMALE_SPEAKERS = new Set([
+  'Angela', 'Anna', 'Anna Connor', 'Asha', 'Bonnie', 'Candice',
+  'Cherie', 'Cherry Tam', 'Chloe', 'Dannie Wan', 'Emily', 'Estella',
+  'Fatima', 'Grace', 'Grace Yau', 'Greta', 'Hannah', 'Helen',
+  'Iris', 'Jessica', 'Julia', 'Kaity', 'Lemy', 'Lily', 'Linda',
+  'Maria', 'Mary', 'Monica', 'Ms Chan', 'Ms Reyes', 'Ms. Stanley',
+  'Nancy', 'Natalie', 'Prof Larssen', 'Rachel', 'Sandy', 'Sarah',
+  'Sarah Lo', 'Sokari', 'Stella', 'Traveller 2', 'Wendy',
+]);
+
+function isFemaleSpeaker(speaker: string): boolean {
+  const s = (speaker || '').trim();
+  if (FEMALE_SPEAKERS.has(s)) return true;
+  return /^(ms\.?|mrs\.?|miss|mum|mother|lady|woman|girl)\b/i.test(s);
+}
+
 const TIERS = [
   { name: '青銅 Bronze', min: 0, badge: 'bg-amber-900/20 text-amber-300 border-amber-700/50' },
   { name: '白銀 Silver', min: 20, badge: 'bg-slate-400/20 text-slate-200 border-slate-400/50' },
@@ -339,13 +355,32 @@ export default function TodayDrillPage() {
     window.speechSynthesis.resume();
 
     const voices = window.speechSynthesis.getVoices();
-    const ukFemale =
-      voices.find((v) => /en[-_]GB/i.test(v.lang) && /female|kate|serena|martha|stephanie/i.test(v.name)) ||
-      voices.find((v) => /en[-_]GB/i.test(v.lang)) ||
+    const KNOWN_MALE_RE = /\bmale\b|daniel|oliver|arthur|ryan|thomas|george|alex|fred|aaron|david|james|reed|rocko|eddy|grandpa/i;
+
+    // Prioritize UK female, then natural Apple/Commonwealth English female (never fall back to Apple's male en-GB Daniel!)
+    const femaleVoice =
+      voices.find(
+        (v) =>
+          /en[-_]GB/i.test(v.lang) &&
+          /female|sonia|libby|maisie|hazel|kate|serena|martha|stephanie/i.test(v.name)
+      ) ||
+      voices.find(
+        (v) =>
+          /^en/i.test(v.lang) &&
+          /female|karen|moira|tessa|samantha|victoria|ava|allison|susan|zira/i.test(v.name)
+      ) ||
+      voices.find((v) => /^en/i.test(v.lang) && !KNOWN_MALE_RE.test(v.name)) ||
       voices.find((v) => /^en/i.test(v.lang));
-    const ukMale =
-      voices.find((v) => /en[-_]GB/i.test(v.lang) && /male|daniel|oliver|arthur/i.test(v.name)) ||
-      ukFemale;
+
+    const maleVoice =
+      voices.find(
+        (v) =>
+          /en[-_]GB/i.test(v.lang) &&
+          /\bmale\b|daniel|oliver|arthur|ryan|thomas|george/i.test(v.name)
+      ) ||
+      voices.find((v) => /^en/i.test(v.lang) && KNOWN_MALE_RE.test(v.name)) ||
+      voices.find((v) => /en[-_]GB/i.test(v.lang)) ||
+      femaleVoice;
 
     for (const turn of dialogue) {
       while (isPausedRef.current) {
@@ -373,12 +408,17 @@ export default function TodayDrillPage() {
         }, 250);
 
         const u = new SpeechSynthesisUtterance(turn.text);
-        u.lang = 'en-GB';
+        const female = isFemaleSpeaker(turn.speaker);
+        const chosen = female ? femaleVoice : maleVoice;
+        if (chosen) {
+          u.voice = chosen;
+          u.lang = chosen.lang || 'en-GB';
+        } else {
+          u.lang = 'en-GB';
+        }
         u.rate = 0.95;
-        u.pitch = 1.0;
+        u.pitch = female ? 1.06 : 0.96;
         u.volume = 1.0;
-        if (turn.speaker === 'Marcus' && ukMale) u.voice = ukMale;
-        else if (ukFemale) u.voice = ukFemale;
 
         u.onend = () => finish();
         u.onerror = () => finish();
@@ -961,7 +1001,7 @@ export default function TodayDrillPage() {
                   </div>
                 </div>
                 <p className="text-xs text-slate-300">
-                  你已完成今日（{quizDate}）嘅挑戰！以下已為你展開全卷雙人對話原文及廣東話 [G·M·P·S] 詳解，你可以無限重聽溫習，聽日再嚟衝分！
+                  你已完成今日（{quizDate}）嘅挑戰！以下已為你展開全卷考評局錄音原文及廣東話 [G·M·P·S] 詳解，你可以無限重聽溫習，聽日再嚟衝分！
                 </p>
                 {submitted?.dbError && (
                   <p className="text-xs text-rose-300 bg-rose-950/60 px-3 py-1.5 rounded-lg">
@@ -1021,7 +1061,7 @@ export default function TodayDrillPage() {
                             : played && !teacherUnlocked && !submitted && !lockedUntilTomorrow
                             ? '已播放 (單次限制)'
                             : submitted || lockedUntilTomorrow
-                            ? '重聽雙人對話'
+                            ? '重聽本題錄音'
                             : '撳播本題錄音'}
                         </button>
 
@@ -1079,7 +1119,7 @@ export default function TodayDrillPage() {
                         <p className="text-slate-700 font-medium">{gRes.coachingTip}</p>
 
                         <div className="bg-white p-3 rounded-lg border border-slate-200 space-y-1">
-                          <div className="font-bold text-slate-500 uppercase text-[11px]">Tapescript 雙人對話原文對照</div>
+                          <div className="font-bold text-slate-500 uppercase text-[11px]">Tapescript 考評局錄音原文對照</div>
                           {q.dialogue.map((line, i) => (
                             <p key={i} className="text-slate-700">
                               <strong>{line.speaker}:</strong> {line.text}
