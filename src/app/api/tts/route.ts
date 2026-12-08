@@ -6,11 +6,11 @@ export async function POST(req: Request) {
   try {
     const { quizDate, questionId, dialogue } = await req.json();
     const sb = getSupabaseAdmin();
-    const storagePath = `${quizDate || 'live'}/${questionId}.wav`;
+    // Versioned cache path bypasses old male-only WAVs and reuses audio across dates
+    const storagePath = `v2-voices/${questionId || quizDate || 'live'}.wav`;
 
     if (sb) {
       const { data: pub } = sb.storage.from('listening-audio').getPublicUrl(storagePath);
-      // Check if file already exists via HEAD request
       if (pub?.publicUrl) {
         const check = await fetch(pub.publicUrl, { method: 'HEAD' }).catch(() => null);
         if (check && check.ok) {
