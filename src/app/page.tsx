@@ -270,7 +270,7 @@ export default function TodayDrillPage() {
         const warm = new SpeechSynthesisUtterance(' ');
         warm.volume = 0.01;
         warm.rate = 2.0;
-        warm.lang = 'en-GB';
+        warm.lang = 'en-US';
         window.speechSynthesis.speak(warm);
       }
     } catch {}
@@ -354,33 +354,66 @@ export default function TodayDrillPage() {
     window.speechSynthesis.cancel();
     window.speechSynthesis.resume();
 
-    const voices = window.speechSynthesis.getVoices();
-    const KNOWN_MALE_RE = /\bmale\b|daniel|oliver|arthur|ryan|thomas|george|alex|fred|aaron|david|james|reed|rocko|eddy|grandpa/i;
+    let voices = window.speechSynthesis.getVoices();
+    if (!voices || voices.length === 0) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 600);
+        window.speechSynthesis.onvoiceschanged = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+      voices = window.speechSynthesis.getVoices();
+    }
 
-    // Prioritize UK female, then natural Apple/Commonwealth English female (never fall back to Apple's male en-GB Daniel!)
-    const femaleVoice =
-      voices.find(
-        (v) =>
-          /en[-_]GB/i.test(v.lang) &&
-          /female|sonia|libby|maisie|hazel|kate|serena|martha|stephanie/i.test(v.name)
-      ) ||
-      voices.find(
-        (v) =>
-          /^en/i.test(v.lang) &&
-          /female|karen|moira|tessa|samantha|victoria|ava|allison|susan|zira/i.test(v.name)
-      ) ||
-      voices.find((v) => /^en/i.test(v.lang) && !KNOWN_MALE_RE.test(v.name)) ||
-      voices.find((v) => /^en/i.test(v.lang));
+    const enVoices = voices.filter((v) => /^en/i.test(v.lang));
+    const FEMALE_PATTERNS = [
+      /Google UK English Female/i,
+      /\b(Sonia|Libby|Maisie|Hazel|Serena|Martha|Kate|Stephanie)\b/i,
+      /\b(Karen|Moira|Tessa)\b/i,
+      /\b(Samantha|Ava|Allison|Susan|Victoria|Zira)\b/i,
+      /Google US English/i,
+      /female/i,
+    ];
+    const MALE_PATTERNS = [
+      /Google UK English Male/i,
+      /\b(Daniel|Oliver|Arthur|Ryan|Thomas|George|James)\b/i,
+      /\b(Alex|Aaron|David|Fred|Rishi|Gordon)\b/i,
+      /\bmale\b/i,
+    ];
 
-    const maleVoice =
-      voices.find(
-        (v) =>
-          /en[-_]GB/i.test(v.lang) &&
-          /\bmale\b|daniel|oliver|arthur|ryan|thomas|george/i.test(v.name)
-      ) ||
-      voices.find((v) => /^en/i.test(v.lang) && KNOWN_MALE_RE.test(v.name)) ||
-      voices.find((v) => /en[-_]GB/i.test(v.lang)) ||
-      femaleVoice;
+    const femalePool: SpeechSynthesisVoice[] = [];
+    for (const pat of FEMALE_PATTERNS) {
+      for (const v of enVoices) {
+        const cleanName = v.name.replace(/female/gi, '');
+        if ((pat.test(v.name) || pat.test(v.voiceURI)) && !/\bmale\b/i.test(cleanName) && !femalePool.includes(v)) {
+          femalePool.push(v);
+        }
+      }
+    }
+
+    const malePool: SpeechSynthesisVoice[] = [];
+    for (const pat of MALE_PATTERNS) {
+      for (const v of enVoices) {
+        if ((pat.test(v.name) || pat.test(v.voiceURI)) && !/female/i.test(v.name) && !malePool.includes(v)) {
+          malePool.push(v);
+        }
+      }
+    }
+
+    const speakerVoiceAssigned = new Map<string, SpeechSynthesisVoice | undefined>();
+    let fIdx = 0;
+    let mIdx = 0;
+    for (const t of dialogue) {
+      const sp = (t.speaker || '').trim();
+      if (!speakerVoiceAssigned.has(sp)) {
+        if (isFemaleSpeaker(sp)) {
+          speakerVoiceAssigned.set(sp, femalePool.length > 0 ? femalePool[fIdx++ % femalePool.length] : enVoices[0]);
+        } else {
+          speakerVoiceAssigned.set(sp, malePool.length > 0 ? malePool[mIdx++ % malePool.length] : enVoices[0]);
+        }
+      }
+    }
 
     for (const turn of dialogue) {
       while (isPausedRef.current) {
@@ -408,16 +441,18 @@ export default function TodayDrillPage() {
         }, 250);
 
         const u = new SpeechSynthesisUtterance(turn.text);
-        const female = isFemaleSpeaker(turn.speaker);
-        const chosen = female ? femaleVoice : maleVoice;
+        const sp = (turn.speaker || '').trim();
+        const female = isFemaleSpeaker(sp);
+        const chosen = speakerVoiceAssigned.get(sp);
         if (chosen) {
+          // Set lang BEFORE voice so iOS/macOS WebKit never resets voice back to en-GB male Daniel
+          u.lang = chosen.lang;
           u.voice = chosen;
-          u.lang = chosen.lang || 'en-GB';
         } else {
-          u.lang = 'en-GB';
+          u.lang = female ? 'en-US' : 'en-GB';
         }
         u.rate = 0.95;
-        u.pitch = female ? 1.06 : 0.96;
+        u.pitch = female ? 1.08 : 0.95;
         u.volume = 1.0;
 
         u.onend = () => finish();
@@ -441,7 +476,7 @@ export default function TodayDrillPage() {
     activeModeRef.current = null;
 
     const audioFetchPromise = (async (): Promise<string> => {
-      if (q.audio_url) return q.audio_url;
+      if (q.audio_url && q.audio_url.includes('v3-voices/')) return q.audio_url;
       if (audioCacheRef.current[q.id]) return audioCacheRef.current[q.id];
       try {
         const res = await fetch('/api/tts', {
@@ -1214,3 +1249,4 @@ export default function TodayDrillPage() {
     </div>
   );
 }
+// === END OF PAGE_TSX ===
