@@ -117,6 +117,12 @@ export default function TodayDrillPage() {
   const [adminData, setAdminData] = useState<any>(null);
   const [adminError, setAdminError] = useState('');
   const [adminClassFilter, setAdminClassFilter] = useState<'ALL' | 'F4' | 'F5' | 'F6'>('ALL');
+  const [adminSelectedDate, setAdminSelectedDate] = useState<string>('');
+  const [adminStatusFilter, setAdminStatusFilter] = useState<'ALL' | 'SUBMITTED' | 'MISSING'>('ALL');
+  const [adminSearch, setAdminSearch] = useState<string>('');
+  const [adminOnlyMistakes, setAdminOnlyMistakes] = useState<boolean>(false);
+  const [expandedRowMap, setExpandedRowMap] = useState<Record<string, boolean>>({});
+  const [historyStudentId, setHistoryStudentId] = useState<string | null>(null);
 
   const sharedAudioRef = useRef<HTMLAudioElement | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -614,32 +620,55 @@ export default function TodayDrillPage() {
       return;
     }
     setAdminData(data);
+    setAdminSelectedDate((prev) => prev || data.today || '');
     setTeacherUnlocked(true);
     setDbConnected(Boolean(data.dbConnected));
   };
 
+  const csvCell = (val: any) => `"${String(val ?? '').replace(/"/g, '""')}"`;
+
   const exportCsv = () => {
     if (!adminData?.students) return;
+    const targetDate = adminSelectedDate || adminData.today;
     const attemptByStu = new Map<string, any>();
     for (const a of adminData.attempts || []) {
-      if (a.quiz_date === adminData.today) {
+      if (a.quiz_date === targetDate && !attemptByStu.has(a.student_id)) {
         attemptByStu.set(a.student_id, a);
       }
     }
-    const header = ['English Name', 'Class', 'Today Date', 'Today Score (/10)', 'Total Score', 'Quizzes Completed', 'Streak Days', 'Last Completed Date'];
+    const header = [
+      'English Name',
+      'Class',
+      'Quiz Date',
+      'Score (/10)',
+      'Total Score',
+      'Quizzes Completed',
+      'Streak Days',
+      'Q1', 'Q2', 'Q3', 'Q4', 'Q5', 'Q6', 'Q7', 'Q8', 'Q9', 'Q10',
+    ];
     const rows = adminData.students
       .filter((s: any) => adminClassFilter === 'ALL' || s.class_name === adminClassFilter)
       .map((s: any) => {
-        const todayAtt = attemptByStu.get(s.id);
+        const att = attemptByStu.get(s.id);
+        const dets = Array.isArray(att?.details) ? att.details : [];
+        const qCols = Array.from({ length: 10 }, (_, i) => {
+          const d = dets[i];
+          if (!att) return csvCell('-');
+          if (!d) return csvCell('');
+          const mark = d.correct ? '✓' : '✗';
+          const ansTxt = (d.studentInput || '').trim() || '(空白)';
+          const stdTxt = d.primaryAnswer || d.targetDisplay || '';
+          return csvCell(d.correct ? `${mark} ${ansTxt}` : `${mark} ${ansTxt} [應填: ${stdTxt}]`);
+        });
         return [
-          `"${s.english_name}"`,
-          s.class_name,
-          adminData.today,
-          todayAtt ? todayAtt.score : '未交',
-          s.total_score || 0,
-          s.quizzes_completed || 0,
-          s.streak_days || 0,
-          s.last_completed_date || '-',
+          csvCell(s.english_name),
+          csvCell(s.class_name),
+          csvCell(targetDate),
+          csvCell(att ? att.score : '未交'),
+          csvCell(s.total_score || 0),
+          csvCell(s.quizzes_completed || 0),
+          csvCell(s.streak_days || 0),
+          ...qCols,
         ].join(',');
       });
 
@@ -648,174 +677,639 @@ export default function TodayDrillPage() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `Mindficient_P3A_Scores_${adminData.today}.csv`;
+    a.download = `Mindficient_P3A_Summary_${adminClassFilter}_${targetDate}.csv`;
     a.click();
   };
 
-  const renderTeacherDashboardCard = () => (
-    <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b pb-3">
-        <div>
-          <h2 className="font-extrabold text-lg text-slate-900">📊 思鋒教育 — 老師專屬成績管理後台</h2>
-          <p className="text-xs text-slate-500">無需登入學生帳號！直接按 F4 / F5 / F6 檢視全班交齊情況、分數及匯出 Excel。</p>
+  const exportDetailedAnswersCsv = () => {
+    if (!adminData?.attempts) return;
+    const stuMap = new Map<string, any>(
+      (adminData.students || []).map((s: any) => [s.id, s])
+    );
+    const header = [
+      'Date 日期',
+      'Class 級別',
+      'English Name 學生英文名',
+      'Daily Score 當日得分',
+      'Q# 題號',
+      'DSE Ref 歷屆題號',
+      'Student Answer 學生作答',
+      'Standard Answer 標準答案',
+      'Result 對錯',
+      'Diagnosis GMP診斷',
+      'Question Stem 題目句子',
+    ];
+    const rows: string[] = [];
+    const sortedAttempts = [...(adminData.attempts || [])].sort((a: any, b: any) =>
+      String(b.quiz_date || '').localeCompare(String(a.quiz_date || ''))
+    );
+
+    for (const att of sortedAttempts) {
+      const stu = stuMap.get(att.student_id) || att.students || {};
+      const cls = stu.class_name || '-';
+      if (adminClassFilter !== 'ALL' && cls !== adminClassFilter) continue;
+      const eName = stu.english_name || 'Unknown';
+      const dets = Array.isArray(att.details) ? att.details : [];
+      dets.forEach((d: any, idx: number) => {
+        if (adminOnlyMistakes && d.correct) return;
+        const dseRef = d.year ? `DSE ${d.year} ${d.qNum || ''}`.trim() : (d.questionId || '');
+        rows.push(
+          [
+            csvCell(att.quiz_date || ''),
+            csvCell(cls),
+            csvCell(eName),
+            csvCell(`${att.score ?? 0}/${att.max_score || 10}`),
+            csvCell(`Q${idx + 1}`),
+            csvCell(dseRef),
+            csvCell((d.studentInput || '').trim() || '(空白)'),
+            csvCell(d.primaryAnswer || d.targetDisplay || ''),
+            csvCell(d.correct ? '啱 (Correct)' : '錯 (Wrong)'),
+            csvCell(d.badge || ''),
+            csvCell(d.questionStem || ''),
+          ].join(',')
+        );
+      });
+    }
+
+    const csvContent = '\uFEFF' + [header.join(','), ...rows].join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Mindficient_P3A_All_Answers_${adminClassFilter}_${adminData.today}.csv`;
+    a.click();
+  };
+
+  const renderAttemptAnswerSheet = (att: any) => {
+    const dets = Array.isArray(att?.details) ? att.details : [];
+    if (dets.length === 0) {
+      return (
+        <div className="p-3 text-xs text-slate-500 bg-white rounded-xl border">
+          此份舊紀錄未包含逐題作答明細。
         </div>
-        {adminData && (
-          <div className="flex items-center gap-2">
-            <button
-              onClick={() => loadTeacherDashboard()}
-              className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-700 flex items-center gap-1"
-            >
-              <RefreshCw className="w-3.5 h-3.5" /> 重新整理
-            </button>
-            <button
-              onClick={exportCsv}
-              className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-xs font-bold text-white flex items-center gap-1.5 shadow-sm"
-            >
-              <Download className="w-3.5 h-3.5" /> 匯出 Excel (CSV)
-            </button>
-          </div>
-        )}
-      </div>
+      );
+    }
+    const visibleDets = dets
+      .map((d: any, idx: number) => ({ ...d, _qNumIndex: idx + 1 }))
+      .filter((d: any) => (!adminOnlyMistakes ? true : !d.correct));
 
-      {!adminData ? (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            loadTeacherDashboard();
-          }}
-          className="max-w-sm mx-auto py-6 space-y-3 text-center"
-        >
-          <Lock className="w-8 h-8 text-rose-600 mx-auto" />
-          <div className="text-sm font-bold text-slate-800">請輸入老師專屬管理 PIN 碼</div>
-          <input
-            type="password"
-            inputMode="numeric"
-            placeholder="輸入 4 位管理密碼..."
-            value={adminPinInput}
-            onChange={(e) => setAdminPinInput(e.target.value)}
-            className="w-full px-4 py-2.5 border rounded-xl text-center tracking-widest font-mono text-lg outline-none focus:ring-2 focus:ring-rose-500"
-          />
-          {adminError && <p className="text-xs text-rose-600 font-bold">{adminError}</p>}
-          <button
-            type="submit"
-            className="w-full py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-sm"
-          >
-            解鎖成績總表 →
-          </button>
-        </form>
-      ) : (
-        <div className="space-y-5">
-          <div className={`p-3.5 rounded-xl border text-xs font-medium flex flex-wrap items-center justify-between gap-2 ${
-            adminData.dbConnected && !adminData.diagnostic
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-              : 'bg-amber-50 border-amber-300 text-amber-900'
-          }`}>
-            <span>
-              {adminData.dbConnected && !adminData.diagnostic
-                ? `🟢 Supabase 雲端資料庫已成功連線（Project: ${adminData.supabaseHost}）• 今日日期：${adminData.today}`
-                : `⚠️ 連線診斷：${adminData.diagnostic}`}
-            </span>
-            <span className="font-bold">總註冊學生：{adminData.students?.length || 0} 人</span>
-          </div>
+    if (visibleDets.length === 0) {
+      return (
+        <div className="p-3 text-xs font-bold text-emerald-700 bg-emerald-50 rounded-xl border border-emerald-200">
+          🎉 全卷滿分無錯題！（取消勾選「只睇答錯題目」即可檢視全部 10 題答案）
+        </div>
+      );
+    }
 
-          <div className="flex gap-2">
-            {(['ALL', 'F4', 'F5', 'F6'] as const).map((f) => (
-              <button
-                key={f}
-                onClick={() => setAdminClassFilter(f)}
-                className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold border ${
-                  adminClassFilter === f
-                    ? 'bg-rose-600 text-white border-rose-600'
-                    : 'bg-slate-50 text-slate-700 border-slate-200'
-                }`}
-              >
-                {f === 'ALL' ? '全部級別' : f}
-              </button>
-            ))}
-          </div>
-
-          <div className="overflow-x-auto border rounded-xl">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-900 text-white">
-                <tr>
-                  <th className="p-3">學生英文名</th>
-                  <th className="p-3">級別</th>
-                  <th className="p-3">今日狀態 ({adminData.today})</th>
-                  <th className="p-3">累積總分</th>
-                  <th className="p-3">已完成回數</th>
-                  <th className="p-3">連續打卡</th>
+    return (
+      <div className="overflow-x-auto bg-white rounded-xl border border-slate-200 shadow-inner">
+        <table className="w-full text-left text-xs">
+          <thead className="bg-slate-100 text-slate-700 border-b border-slate-200">
+            <tr>
+              <th className="py-2 px-3 w-24">題號</th>
+              <th className="py-2 px-3 w-48">學生作答答案</th>
+              <th className="py-2 px-3 w-48">標準答案</th>
+              <th className="py-2 px-3">題目提示 &amp; GMP 診斷</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {visibleDets.map((d: any) => {
+              const rawAns = typeof d.studentInput === 'string' ? d.studentInput.trim() : '';
+              const stdPrimary = d.primaryAnswer || d.targetDisplay || '-';
+              const dseTag = d.year ? `${d.year} ${d.qNum || ''}`.trim() : (d.questionId || '');
+              return (
+                <tr key={`${att.id}_${d._qNumIndex}`} className={d.correct ? 'bg-white' : 'bg-rose-50/40'}>
+                  <td className="py-2 px-3 align-top">
+                    <div className="font-extrabold text-slate-900">Q{d._qNumIndex}</div>
+                    {dseTag && <div className="text-[10px] text-slate-500 font-semibold">{dseTag}</div>}
+                  </td>
+                  <td className="py-2 px-3 align-top">
+                    {d.correct ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900 font-bold font-mono">
+                        ✅ {rawAns || '(空白)'}
+                      </span>
+                    ) : rawAns ? (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-100 text-rose-800 font-bold font-mono">
+                        ❌ {rawAns}
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-200 text-slate-600 font-semibold">
+                        ⚪ (未填空白)
+                      </span>
+                    )}
+                  </td>
+                  <td className="py-2 px-3 align-top">
+                    <div className="font-bold text-emerald-700 font-mono">{stdPrimary}</div>
+                    {d.targetDisplay && d.targetDisplay !== stdPrimary && (
+                      <div className="text-[10px] text-slate-400 mt-0.5">{d.targetDisplay}</div>
+                    )}
+                  </td>
+                  <td className="py-2 px-3 align-top space-y-0.5">
+                    {!d.correct && d.badge && (
+                      <div className="text-[11px] font-bold text-rose-700">{d.badge}</div>
+                    )}
+                    {d.questionStem && (
+                      <div className="text-[11px] text-slate-600 leading-snug">{d.questionStem}</div>
+                    )}
+                  </td>
                 </tr>
-              </thead>
-              <tbody className="divide-y">
-                {(adminData.students || [])
-                  .filter((s: any) => adminClassFilter === 'ALL' || s.class_name === adminClassFilter)
-                  .map((s: any) => {
-                    const todayAtt = (adminData.attempts || []).find(
-                      (a: any) => a.student_id === s.id && a.quiz_date === adminData.today
-                    );
-                    return (
-                      <tr key={s.id} className="hover:bg-slate-50">
-                        <td className="p-3 font-bold text-slate-900">{s.english_name}</td>
-                        <td className="p-3">
-                          <span className="px-2 py-0.5 rounded bg-rose-50 text-rose-700 font-bold">{s.class_name}</span>
-                        </td>
-                        <td className="p-3">
-                          {todayAtt ? (
-                            <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 font-bold">
-                              ✅ 已交 ({todayAtt.score} / {todayAtt.max_score || 10})
-                            </span>
-                          ) : (
-                            <span className="px-2.5 py-1 rounded-full bg-slate-100 text-slate-500 font-medium">
-                              ⏳ 今日未交
-                            </span>
-                          )}
-                        </td>
-                        <td className="p-3 font-extrabold text-slate-900">{s.total_score || 0} 分</td>
-                        <td className="p-3 text-slate-600">{s.quizzes_completed || 0} 次</td>
-                        <td className="p-3 text-amber-600 font-bold">🔥 {s.streak_days || 0} 日</td>
-                      </tr>
-                    );
-                  })}
-                {(adminData.students || []).length === 0 && (
-                  <tr>
-                    <td colSpan={6} className="p-6 text-center text-slate-400">
-                      暫時未有學生交卷紀錄
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    );
+  };
 
-          {adminData.topMistakes?.length > 0 && (
-            <div className="space-y-2">
-              <h3 className="font-bold text-sm text-slate-900">🔥 全中心高危失分字 Top 榜（上堂重點拆解）</h3>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                {adminData.topMistakes.map((m: any) => (
-                  <div key={m.item_id} className="p-3 rounded-xl bg-rose-50/70 border border-rose-200 text-xs flex justify-between items-center">
-                    <div>
-                      <div className="font-extrabold text-slate-900">{m.target} <span className="text-slate-500 font-normal">({m.item_id})</span></div>
-                      <div className="text-rose-700 mt-0.5">學生常錯寫：{m.samples.join(' / ')}</div>
-                    </div>
-                    <span className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-bold shrink-0">
-                      錯 {m.count} 次
-                    </span>
-                  </div>
-                ))}
-              </div>
+  const renderTeacherDashboardCard = () => {
+    const allAttempts: any[] = adminData?.attempts || [];
+    const allStudents: any[] = adminData?.students || [];
+    const activeDate = adminSelectedDate || adminData?.today || '';
+
+    // Collect all dates with submission counts (respecting class filter)
+    const filteredStudentIds = new Set(
+      allStudents
+        .filter((s: any) => adminClassFilter === 'ALL' || s.class_name === adminClassFilter)
+        .map((s: any) => s.id)
+    );
+
+    const dateCountMap = new Map<string, number>();
+    if (adminData?.today) dateCountMap.set(adminData.today, 0);
+    for (const dStr of adminData?.availableDates || []) {
+      if (!dateCountMap.has(dStr)) dateCountMap.set(dStr, 0);
+    }
+    for (const att of allAttempts) {
+      if (!att?.quiz_date) continue;
+      if (!dateCountMap.has(att.quiz_date)) dateCountMap.set(att.quiz_date, 0);
+      if (adminClassFilter === 'ALL' || filteredStudentIds.has(att.student_id)) {
+        dateCountMap.set(att.quiz_date, (dateCountMap.get(att.quiz_date) || 0) + 1);
+      }
+    }
+    const sortedDates = Array.from(dateCountMap.keys()).sort((a, b) => b.localeCompare(a));
+
+    // Map attempts on activeDate by student_id & count total attempts per student
+    const dateAttemptByStu = new Map<string, any>();
+    const totalAttemptsByStu = new Map<string, any[]>();
+    for (const att of allAttempts) {
+      const arr = totalAttemptsByStu.get(att.student_id) || [];
+      arr.push(att);
+      totalAttemptsByStu.set(att.student_id, arr);
+      if (att.quiz_date === activeDate && !dateAttemptByStu.has(att.student_id)) {
+        dateAttemptByStu.set(att.student_id, att);
+      }
+    }
+
+    const searchTrim = adminSearch.trim().toLowerCase();
+    const classStudents = allStudents.filter((s: any) => {
+      if (adminClassFilter !== 'ALL' && s.class_name !== adminClassFilter) return false;
+      if (searchTrim && !String(s.english_name || '').toLowerCase().includes(searchTrim)) return false;
+      return true;
+    });
+
+    const submittedCountOnDate = classStudents.filter((s: any) => dateAttemptByStu.has(s.id)).length;
+    const missingCountOnDate = classStudents.length - submittedCountOnDate;
+
+    const visibleStudents = classStudents.filter((s: any) => {
+      const hasSub = dateAttemptByStu.has(s.id);
+      if (adminStatusFilter === 'SUBMITTED') return hasSub;
+      if (adminStatusFilter === 'MISSING') return !hasSub;
+      return true;
+    });
+
+    const focusedStudent = historyStudentId
+      ? allStudents.find((s: any) => s.id === historyStudentId) || null
+      : null;
+    const focusedAttempts = historyStudentId
+      ? [...(totalAttemptsByStu.get(historyStudentId) || [])].sort((a, b) =>
+          String(b.quiz_date || '').localeCompare(String(a.quiz_date || ''))
+        )
+      : [];
+
+    const toggleExpandAllOnDate = () => {
+      const submittedVisible = visibleStudents.filter((s: any) => dateAttemptByStu.has(s.id));
+      const allOpen =
+        submittedVisible.length > 0 &&
+        submittedVisible.every((s: any) => expandedRowMap[`${activeDate}_${s.id}`]);
+      const nextMap = { ...expandedRowMap };
+      for (const s of submittedVisible) {
+        nextMap[`${activeDate}_${s.id}`] = !allOpen;
+      }
+      setExpandedRowMap(nextMap);
+    };
+
+    return (
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b pb-3">
+          <div>
+            <h2 className="font-extrabold text-lg text-slate-900">📊 思鋒教育 — 老師專屬成績及逐題答案後台</h2>
+            <p className="text-xs text-slate-500">
+              可自由切換日期睇全班 Q1–Q10 實際作答、點學生名睇歷日全紀錄，或一鍵匯出逐題明細 Excel。
+            </p>
+          </div>
+          {adminData && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={() => loadTeacherDashboard()}
+                className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-700 flex items-center gap-1"
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> 重新整理
+              </button>
+              <button
+                onClick={exportCsv}
+                className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-xs font-bold text-white flex items-center gap-1.5 shadow-sm"
+              >
+                <Download className="w-3.5 h-3.5" /> 匯出當日分數表
+              </button>
+              <button
+                onClick={exportDetailedAnswersCsv}
+                className="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-xs font-bold text-amber-300 flex items-center gap-1.5 shadow-sm"
+              >
+                <Download className="w-3.5 h-3.5" /> 匯出歷日逐題明細 (CSV)
+              </button>
             </div>
           )}
         </div>
-      )}
-    </div>
-  );
+
+        {!adminData ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              loadTeacherDashboard();
+            }}
+            className="max-w-sm mx-auto py-6 space-y-3 text-center"
+          >
+            <Lock className="w-8 h-8 text-rose-600 mx-auto" />
+            <div className="text-sm font-bold text-slate-800">請輸入老師專屬管理 PIN 碼</div>
+            <input
+              type="password"
+              inputMode="numeric"
+              placeholder="輸入 4 位管理密碼..."
+              value={adminPinInput}
+              onChange={(e) => setAdminPinInput(e.target.value)}
+              className="w-full px-4 py-2.5 border rounded-xl text-center tracking-widest font-mono text-lg outline-none focus:ring-2 focus:ring-rose-500"
+            />
+            {adminError && <p className="text-xs text-rose-600 font-bold">{adminError}</p>}
+            <button
+              type="submit"
+              className="w-full py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-sm"
+            >
+              解鎖成績總表 →
+            </button>
+          </form>
+        ) : focusedStudent ? (
+          /* ================= MODE A: SINGLE STUDENT FULL DAILY HISTORY ================= */
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl bg-slate-900 text-white">
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  onClick={() => setHistoryStudentId(null)}
+                  className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold text-amber-300 flex items-center gap-1"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" /> 返回全班名單
+                </button>
+                <div>
+                  <div className="text-base font-extrabold flex items-center gap-2">
+                    👤 {focusedStudent.english_name}
+                    <span className="px-2 py-0.5 rounded bg-rose-600 text-white text-xs font-bold">
+                      {focusedStudent.class_name}
+                    </span>
+                  </div>
+                  <div className="text-xs text-slate-300 mt-0.5">
+                    累積總分：{focusedStudent.total_score || 0} 分 • 已完成：{focusedAttempts.length} 回 • 連續打卡：🔥 {focusedStudent.streak_days || 0} 日
+                  </div>
+                </div>
+              </div>
+
+              <button
+                onClick={() => setAdminOnlyMistakes((v) => !v)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                  adminOnlyMistakes
+                    ? 'bg-rose-600 text-white border-rose-500'
+                    : 'bg-slate-800 text-slate-200 border-slate-700 hover:bg-slate-700'
+                }`}
+              >
+                {adminOnlyMistakes ? '🎯 現正只顯示錯題（撳此睇全部 10 題）' : '🎯 只睇答錯題目'}
+              </button>
+            </div>
+
+            {focusedAttempts.length === 0 ? (
+              <div className="p-8 text-center text-sm text-slate-400 border rounded-xl">
+                呢位學生暫時未有任何交卷紀錄。
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {focusedAttempts.map((att: any) => (
+                  <div key={att.id} className="border border-slate-200 rounded-xl overflow-hidden bg-slate-50">
+                    <div className="px-4 py-2.5 bg-slate-100 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="font-extrabold text-slate-900 flex items-center gap-2">
+                        <span>📅 練習日期：{att.quiz_date}</span>
+                        {att.quiz_date === adminData.today && (
+                          <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">
+                            今日
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-3">
+                        {att.created_at && (
+                          <span className="text-slate-500">
+                            交卷時間：{new Date(att.created_at).toLocaleString('zh-HK', { timeZone: 'Asia/Hong_Kong' })}
+                          </span>
+                        )}
+                        <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 font-extrabold">
+                          得分：{att.score} / {att.max_score || 10}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="p-3">{renderAttemptAnswerSheet(att)}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : (
+          /* ================= MODE B: CLASS BY DATE + EXPANDABLE ANSWERS ================= */
+          <div className="space-y-4">
+            <div
+              className={`p-3.5 rounded-xl border text-xs font-medium flex flex-wrap items-center justify-between gap-2 ${
+                adminData.dbConnected && !adminData.diagnostic
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  : 'bg-amber-50 border-amber-300 text-amber-900'
+              }`}
+            >
+              <span>
+                {adminData.dbConnected && !adminData.diagnostic
+                  ? `🟢 Supabase 已連線（${adminData.supabaseHost}）• 今日日期：${adminData.today}`
+                  : `⚠️ 連線診斷：${adminData.diagnostic}`}
+              </span>
+              <span className="font-bold">
+                總註冊學生：{allStudents.length} 人 • 雲端已載入交卷紀錄：{allAttempts.length} 份
+              </span>
+            </div>
+
+            {/* Date Picker Bar */}
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-extrabold text-slate-700">
+                  📅 第一步：揀選查卷日期（現正檢視：<span className="text-rose-600 underline">{activeDate}</span>）
+                </span>
+                <select
+                  value={activeDate}
+                  onChange={(e) => setAdminSelectedDate(e.target.value)}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-rose-500"
+                >
+                  {sortedDates.map((dStr) => (
+                    <option key={dStr} value={dStr}>
+                      {dStr} {dStr === adminData.today ? '(今日)' : ''} — {dateCountMap.get(dStr) || 0} 人已交
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {sortedDates.slice(0, 8).map((dStr) => {
+                  const active = dStr === activeDate;
+                  return (
+                    <button
+                      key={dStr}
+                      onClick={() => setAdminSelectedDate(dStr)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                        active
+                          ? 'bg-slate-900 text-amber-300 border-slate-900 shadow-sm'
+                          : 'bg-white text-slate-700 border-slate-200 hover:border-slate-400'
+                      }`}
+                    >
+                      {dStr === adminData.today ? `今日 ${dStr}` : dStr} ({dateCountMap.get(dStr) || 0})
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Filters & Bulk Expand Controls */}
+            <div className="flex flex-wrap items-center justify-between gap-2.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(['ALL', 'F4', 'F5', 'F6'] as const).map((f) => (
+                  <button
+                    key={f}
+                    onClick={() => setAdminClassFilter(f)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-extrabold border ${
+                      adminClassFilter === f
+                        ? 'bg-rose-600 text-white border-rose-600'
+                        : 'bg-slate-50 text-slate-700 border-slate-200'
+                    }`}
+                  >
+                    {f === 'ALL' ? '全部級別' : f}
+                  </button>
+                ))}
+
+                <span className="mx-1 text-slate-300">|</span>
+
+                <button
+                  onClick={() => setAdminStatusFilter('ALL')}
+                  className={`px-2.5 py-1.5 rounded-xl text-xs font-bold border ${
+                    adminStatusFilter === 'ALL'
+                      ? 'bg-slate-800 text-white border-slate-800'
+                      : 'bg-white text-slate-600 border-slate-200'
+                  }`}
+                >
+                  全部 ({classStudents.length})
+                </button>
+                <button
+                  onClick={() => setAdminStatusFilter('SUBMITTED')}
+                  className={`px-2.5 py-1.5 rounded-xl text-xs font-bold border ${
+                    adminStatusFilter === 'SUBMITTED'
+                      ? 'bg-emerald-600 text-white border-emerald-600'
+                      : 'bg-white text-emerald-700 border-slate-200'
+                  }`}
+                >
+                  ✅ 已交 ({submittedCountOnDate})
+                </button>
+                <button
+                  onClick={() => setAdminStatusFilter('MISSING')}
+                  className={`px-2.5 py-1.5 rounded-xl text-xs font-bold border ${
+                    adminStatusFilter === 'MISSING'
+                      ? 'bg-amber-600 text-white border-amber-600'
+                      : 'bg-white text-slate-600 border-slate-200'
+                  }`}
+                >
+                  ⏳ 未交 ({missingCountOnDate})
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="text"
+                  placeholder="🔍 搜尋學生英文名..."
+                  value={adminSearch}
+                  onChange={(e) => setAdminSearch(e.target.value)}
+                  className="px-3 py-1.5 border border-slate-300 rounded-xl text-xs outline-none focus:ring-2 focus:ring-rose-500 w-44"
+                />
+                <button
+                  onClick={() => setAdminOnlyMistakes((v) => !v)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold border ${
+                    adminOnlyMistakes
+                      ? 'bg-rose-100 text-rose-800 border-rose-300'
+                      : 'bg-slate-100 text-slate-700 border-slate-200'
+                  }`}
+                >
+                  {adminOnlyMistakes ? '🎯 只睇錯題' : '📋 顯示全卷'}
+                </button>
+                <button
+                  onClick={toggleExpandAllOnDate}
+                  className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-sm"
+                >
+                  展開 / 收起全班當日答案
+                </button>
+              </div>
+            </div>
+
+            {/* Students + Expandable Daily Answers Table */}
+            <div className="overflow-x-auto border rounded-xl">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-slate-900 text-white">
+                  <tr>
+                    <th className="p-3">學生英文名（撳名睇歷日全紀錄）</th>
+                    <th className="p-3">級別</th>
+                    <th className="p-3">{activeDate} 狀態及分數</th>
+                    <th className="p-3">當日逐題答案</th>
+                    <th className="p-3">歷日全紀錄</th>
+                    <th className="p-3">累積總分</th>
+                    <th className="p-3">連續打卡</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y">
+                  {visibleStudents.map((s: any) => {
+                    const att = dateAttemptByStu.get(s.id);
+                    const stuAllAtts = totalAttemptsByStu.get(s.id) || [];
+                    const rowKey = `${activeDate}_${s.id}`;
+                    const isExpanded = Boolean(expandedRowMap[rowKey]);
+
+                    return (
+                      <React.Fragment key={s.id}>
+                        <tr className={`hover:bg-slate-50 ${isExpanded ? 'bg-indigo-50/40' : ''}`}>
+                          <td className="p-3 font-bold text-slate-900">
+                            <button
+                              type="button"
+                              onClick={() => setHistoryStudentId(s.id)}
+                              className="text-left hover:text-rose-600 hover:underline font-extrabold"
+                            >
+                              {s.english_name}
+                            </button>
+                          </td>
+                          <td className="p-3">
+                            <span className="px-2 py-0.5 rounded bg-rose-50 text-rose-700 font-bold">
+                              {s.class_name}
+                            </span>
+                          </td>
+                          <td className="p-3">
+                            {att ? (
+                              <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 font-bold">
+                                ✅ 已交 ({att.score} / {att.max_score || 10})
+                              </span>
+                            ) : (
+                              <span className="px-2.5 py-1 rounded-full bg-slate-100 text-slate-500 font-medium">
+                                ⏳ 未交
+                              </span>
+                            )}
+                          </td>
+                          <td className="p-3">
+                            {att ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedRowMap((prev) => ({ ...prev, [rowKey]: !prev[rowKey] }))
+                                }
+                                className={`px-2.5 py-1 rounded-lg font-bold transition ${
+                                  isExpanded
+                                    ? 'bg-slate-900 text-white'
+                                    : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200'
+                                }`}
+                              >
+                                {isExpanded ? '▲ 收起答案' : '👁️ 睇 Q1–Q10 答案 ▼'}
+                              </button>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="p-3">
+                            <button
+                              type="button"
+                              onClick={() => setHistoryStudentId(s.id)}
+                              className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold"
+                            >
+                              📂 歷日全紀錄 ({stuAllAtts.length}回)
+                            </button>
+                          </td>
+                          <td className="p-3 font-extrabold text-slate-900">{s.total_score || 0} 分</td>
+                          <td className="p-3 text-amber-600 font-bold">🔥 {s.streak_days || 0} 日</td>
+                        </tr>
+
+                        {att && isExpanded && (
+                          <tr className="bg-slate-50/90">
+                            <td colSpan={7} className="p-3.5 border-t border-indigo-100">
+                              <div className="flex flex-wrap items-center justify-between gap-2 mb-2 text-xs">
+                                <span className="font-extrabold text-slate-800">
+                                  📝 {s.english_name} ({s.class_name}) — {activeDate} 作答明細（得分：{att.score}/{att.max_score || 10}）
+                                </span>
+                                {att.created_at && (
+                                  <span className="text-slate-500">
+                                    交卷時間：{new Date(att.created_at).toLocaleString('zh-HK', { timeZone: 'Asia/Hong_Kong' })}
+                                  </span>
+                                )}
+                              </div>
+                              {renderAttemptAnswerSheet(att)}
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })}
+
+                  {visibleStudents.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="p-6 text-center text-slate-400">
+                        冇符合篩選條件嘅學生紀錄
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            {adminData.topMistakes?.length > 0 && (
+              <div className="space-y-2">
+                <h3 className="font-bold text-sm text-slate-900">🔥 全中心高危失分字 Top 榜（上堂重點拆解）</h3>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  {adminData.topMistakes.map((m: any) => (
+                    <div
+                      key={m.item_id}
+                      className="p-3 rounded-xl bg-rose-50/70 border border-rose-200 text-xs flex justify-between items-center"
+                    >
+                      <div>
+                        <div className="font-extrabold text-slate-900">
+                          {m.target} <span className="text-slate-500 font-normal">({m.item_id})</span>
+                        </div>
+                        <div className="text-rose-700 mt-0.5">學生常錯寫：{m.samples.join(' / ')}</div>
+                      </div>
+                      <span className="px-2.5 py-1 rounded-lg bg-rose-600 text-white font-bold shrink-0">
+                        錯 {m.count} 次
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   // STANDALONE TEACHER PORTAL (No student login required -> zero test data pollution!)
   if (!student && standaloneTeacherMode) {
     return (
       <div className="min-h-screen bg-slate-50 pb-16">
         <header className="bg-slate-900 text-white border-b-4 border-rose-600 sticky top-0 z-30 shadow-md">
-          <div className="max-w-4xl mx-auto px-4 py-2.5 flex items-center justify-between gap-2">
+          <div className="max-w-5xl mx-auto px-4 py-2.5 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2.5">
               <MindficientLogo className="w-9 h-9" />
               <div>
@@ -834,7 +1328,7 @@ export default function TodayDrillPage() {
             </button>
           </div>
         </header>
-        <main className="max-w-4xl mx-auto px-4 pt-6">
+        <main className="max-w-5xl mx-auto px-4 pt-6">
           {renderTeacherDashboardCard()}
         </main>
       </div>
