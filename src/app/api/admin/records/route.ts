@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseAdmin, getSupabaseStatus, getTodayHKT } from '@/lib/supabaseServer';
+import { getLocalMasterItems } from '@/lib/geminiEngine';
 
 export const dynamic = 'force-dynamic';
 
@@ -20,22 +21,25 @@ export async function POST(req: Request) {
       return NextResponse.json({
         dbConnected: false,
         today,
-        diagnostic: 'Vercel 尚未讀到 NEXT_PUBLIC_SUPABASE_URL 或 SUPABASE_SERVICE_ROLE_KEY（請確認已加落對應嘅 Vercel Project 並已撳 Redeploy）。',
+        diagnostic:
+          'Vercel 尚未讀到 NEXT_PUBLIC_SUPABASE_URL 或 SUPABASE_SERVICE_ROLE_KEY（請確認已加落對應嘅 Vercel Project 並已撳 Redeploy）。',
         students: [],
         attempts: [],
+        availableDates: [today],
         topMistakes: [],
       });
     }
 
-    const [{ data: students, error: sErr }, { data: attempts, error: aErr }, { data: errors }] = await Promise.all([
-      sb.from('students').select('*').order('total_score', { ascending: false }),
-      sb
-        .from('attempts')
-        .select('*, students(english_name, class_name)')
-        .order('created_at', { ascending: false })
-        .limit(150),
-      sb.from('error_book').select('*').order('updated_at', { ascending: false }).limit(200),
-    ]);
+    const [{ data: students, error: sErr }, { data: attempts, error: aErr }, { data: errors }] =
+      await Promise.all([
+        sb.from('students').select('*').order('total_score', { ascending: false }),
+        sb
+          .from('attempts')
+          .select('*, students(english_name, class_name)')
+          .order('created_at', { ascending: false })
+          .limit(2000),
+        sb.from('error_book').select('*').order('updated_at', { ascending: false }).limit(500),
+      ]);
 
     if (sErr || aErr) {
       return NextResponse.json({
@@ -44,12 +48,54 @@ export async function POST(req: Request) {
         diagnostic: `Supabase 資料表讀取錯誤: ${sErr?.message || aErr?.message}（請確認已執行 001_schema.sql）`,
         students: [],
         attempts: [],
+        availableDates: [today],
         topMistakes: [],
       });
     }
 
+    // Enrich every attempt's Q1-Q10 details with master bank standard answers & stems
+    const masterItems = getLocalMasterItems();
+    const masterMap = new Map<string, any>(masterItems.map((it: any) => [it.id, it]));
+
+    const dateSet = new Set<string>([today]);
+    const enrichedAttempts = (attempts || []).map((att: any) => {
+      if (att?.quiz_date) dateSet.add(String(att.quiz_date));
+      const rawDetails = Array.isArray(att?.details) ? att.details : [];
+      const details = rawDetails.map((d: any, idx: number) => {
+        const qid = d?.questionId || d?.id || d?.item_id || '';
+        const m = qid ? masterMap.get(qid) : null;
+        return {
+          ...d,
+          qIndex: idx + 1,
+          questionId: qid,
+          year: d?.year || m?.year || null,
+          qNum: d?.qNum || d?.q_num || m?.q_num || '',
+          primaryAnswer: d?.primaryAnswer || d?.primary_answer || m?.primary_answer || '',
+          targetDisplay: d?.targetDisplay || d?.target_display || m?.target_display || '',
+          questionStem: d?.questionStem || d?.question_stem || m?.question_stem || '',
+          studentInput:
+            typeof d?.studentInput === 'string'
+              ? d.studentInput
+              : typeof d?.student_input === 'string'
+              ? d.student_input
+              : '',
+          correct: Boolean(d?.correct),
+          badge: d?.badge || (d?.correct ? '✅ 答啱' : '❌ 答錯'),
+        };
+      });
+      return {
+        ...att,
+        details,
+      };
+    });
+
+    const availableDates = Array.from(dateSet).sort((a, b) => b.localeCompare(a));
+
     // Aggregate top missed traps across all students
-    const countMap = new Map<string, { item_id: string; target: string; count: number; samples: string[] }>();
+    const countMap = new Map<
+      string,
+      { item_id: string; target: string; count: number; samples: string[] }
+    >();
     for (const row of errors || []) {
       const curr = countMap.get(row.item_id) || {
         item_id: row.item_id,
@@ -58,7 +104,11 @@ export async function POST(req: Request) {
         samples: [],
       };
       curr.count += 1;
-      if (row.student_wrong_answer && curr.samples.length < 4 && !curr.samples.includes(row.student_wrong_answer)) {
+      if (
+        row.student_wrong_answer &&
+        curr.samples.length < 4 &&
+        !curr.samples.includes(row.student_wrong_answer)
+      ) {
         curr.samples.push(row.student_wrong_answer);
       }
       countMap.set(row.item_id, curr);
@@ -71,11 +121,13 @@ export async function POST(req: Request) {
       dbConnected: true,
       supabaseHost: status.url.replace(/^https?:\/\//, '').split('.')[0],
       today,
+      availableDates,
       students: students || [],
-      attempts: attempts || [],
+      attempts: enrichedAttempts,
       topMistakes,
     });
   } catch (e: any) {
     return NextResponse.json({ error: e.message || 'Admin query failed' }, { status: 500 });
   }
 }
+// === END OF ADMIN_RECORDS_ROUTE ===
